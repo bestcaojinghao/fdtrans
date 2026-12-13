@@ -118,6 +118,21 @@ public class Settings extends Activity {
         });
         card1.addView(swNames, lp(14));
 
+        Switch swBi = new Switch(this);
+        swBi.setText("双语对照（译文下面保留英文原文）");
+        swBi.setTextSize(15);
+        swBi.setTextColor(0xFFEEEEEE);
+        swBi.setChecked(sp.getBoolean("bilingual", false));
+        swBi.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton btn, boolean v) {
+                sp.edit().putBoolean("bilingual", v).apply();
+                Push.bool(Settings.this, scoped, "bilingual", v);
+                toast(v ? "已开：译文下面会挂一行原文" : "已关：只显示译文");
+            }
+        });
+        card1.addView(swBi, lp(14));
+
         Switch swDbg = new Switch(this);
         swDbg.setText("诊断日志（排查某些应用没翻译）");
         swDbg.setTextSize(15);
@@ -152,6 +167,51 @@ public class Settings extends Activity {
                 12, 0xFF7E7E7E), lp(12));
         root.addView(card1, lp(20));
 
+        // ---- 一键加入「现在正在用的应用」（与快捷设置磁贴同一实现）----
+        LinearLayout cardFg = card();
+        cardFg.addView(text("一键加入", 15, 0xFF000000), lp(0));
+        Button btnFg = btn("把刚才那个应用加入翻译", 0xFF2E7D32);
+        btnFg.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                final String pkg = AddTile.lastUsedPackage();
+                if (pkg == null) {
+                    toast("没找到刚才那个应用（root 没授权？）");
+                    return;
+                }
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        String msg;
+                        try {
+                            java.util.Set<String> all = Scope.read(Settings.this);
+                            if (all == null) all = new java.util.LinkedHashSet<String>();
+                            if (all.contains(pkg)) {
+                                msg = "已在列表：" + pkg;
+                            } else {
+                                all.add(pkg);
+                                boolean ok = Scope.apply(Settings.this, all);
+                                msg = ok ? ("已加入：" + pkg + "（下次打开该应用即中文）") : "加入失败（root 未授权？）";
+                            }
+                        } catch (Throwable t) {
+                            msg = "出错 " + t;
+                        }
+                        final String m = msg;
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                toast(m);
+                                reload();
+                            }
+                        });
+                    }
+                }).start();
+            }
+        });
+        cardFg.addView(btnFg, lp(10));
+        cardFg.addView(text("先打开要翻译的应用用一下，再回到这里点；也可以切到那个应用后下拉通知栏点「加入翻译」磁贴。",
+                12, 0xFF7E7E7E), lp(12));
+        root.addView(cardFg, lp(20));
+
         // ---- 已加入的应用 ----
         LinearLayout card2 = card();
         LinearLayout head = new LinearLayout(this);
@@ -180,8 +240,34 @@ public class Settings extends Activity {
                 startActivity(i);
             }
         });
-        list.setVerticalScrollBarEnabled(false);
-        list.setNestedScrollingEnabled(false);
+        list.setVerticalScrollBarEnabled(true);
+        list.setFastScrollEnabled(true);
+        list.setFastScrollAlwaysVisible(true);
+        list.setNestedScrollingEnabled(true);
+        list.setOnItemLongClickListener(new AdapterView.OnItemLongClickListener() {
+            @Override
+            public boolean onItemLongClick(AdapterView<?> p, View v, int pos, long id) {
+                if (pos < 0 || pos >= rows.size()) return true;
+                final String pkg = rows.get(pos).pkg;
+                final String label = rows.get(pos).label;
+                new AlertDialog.Builder(Settings.this)
+                        .setTitle(label == null ? pkg : label)
+                        .setItems(new String[]{"暂停这个应用（界面显示原文）",
+                                        "恢复这个应用的中文翻译",
+                                        "移出翻译作用域"},
+                                new android.content.DialogInterface.OnClickListener() {
+                                    @Override public void onClick(android.content.DialogInterface d, int which) {
+                                        java.util.Set<String> one = new java.util.LinkedHashSet<String>();
+                                        one.add(pkg);
+                                        if (which == 0) { Push.persistPaused(Settings.this, pkg, true); Push.bool(Settings.this, one, "paused", true); Push.bool(Settings.this, one, "bounce", true); toast("已暂停（显示原文）：" + pkg); }
+                                        else if (which == 1) { Push.persistPaused(Settings.this, pkg, false); Push.bool(Settings.this, one, "paused", false); Push.bool(Settings.this, one, "bounce", true); toast("已恢复中文：" + pkg); }
+                                        else { removeScoped(pkg); }
+                                    }
+                                })
+                        .show();
+                return true;
+            }
+        });
         fitList();
         card2.addView(list, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, listHeight()));
@@ -355,6 +441,29 @@ public class Settings extends Activity {
         });
         card4.addView(killApps, lp(8));
         card4.addView(text("某个应用改了设置/刚翻完却还是英文 → 点这个。进程不重启就还是老的 hook 状态。",
+                12, 0xFF7E7E7E), lp(6));
+        Button batt = btn("把已加入的应用加进电池白名单（减少被系统杀掉）", 0xFF33302A);
+        batt.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                final Set<String> pk = fetchScoped();
+                toast("正在给 " + pk.size() + " 个应用加白名单");
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        StringBuilder sb = new StringBuilder();
+                        for (String p : pk) {
+                            String r = Scope.suMM("cmd deviceidle whitelist +" + p + " 2>&1");
+                            if (r != null && r.trim().length() > 0) sb.append(p).append(": ").append(r.trim()).append('\n');
+                        }
+                        final String out = sb.length() == 0 ? "全部已在白名单" : sb.toString();
+                        ui.post(new Runnable() { public void run() { toast(out.length() > 200 ? out.substring(0, 200) : out); } });
+                    }
+                }, "fdtrans-batt").start();
+            }
+        });
+        card4.addView(batt, lp(12));
+        card4.addView(text("本机省电/内存策略会把后台应用直接杀掉，表现为「打开就没了、闪退」。加白名单能显著减少这种情况（不需要重启手机）。",
                 12, 0xFF7E7E7E), lp(6));
         card4.addView(restart, lp(12));
         Button bridge = btn(Bridge.running ? "关闭后台代翻服务" : "开启后台代翻服务（没联网权限的应用）", 0xFF2E4A44);
@@ -878,14 +987,45 @@ public class Settings extends Activity {
 
 
     /** 列表按行数撑满，交给外层 ScrollView 统一滚动——否则内嵌 ListView 只露前几行且滑不动。 */
+    /** 长按菜单：移出作用域（改 LSPosed 配置 → 重启 lspd → 杀掉该应用）。 */
+    private void removeScoped(final String pkg) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    java.util.Set<String> all = Scope.read(Settings.this);
+                    if (all.contains(pkg)) {
+                        all.remove(pkg);
+                        Scope.apply(Settings.this, all);
+                        Scope.restartLspd();
+                        Scope.su("am force-stop " + pkg);
+                    }
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            toast("已移出翻译：" + pkg);
+                            reload();
+                        }
+                    });
+                } catch (Throwable t) {
+                    ui.post(new Runnable() {
+                        @Override public void run() { toast("移出失败：root 权限"); }
+                    });
+                }
+            }
+        }).start();
+    }
+
     private java.util.Set<String> fetchScoped() {
         java.util.Set<String> r = Scope.read(this);
         return r == null ? new java.util.LinkedHashSet<String>() : r;
     }
 
+    /** 列表取「内容高度」与「屏幕 46%」的较小值：行数少时不留白，行数多时自身可滚。 */
     private int listHeight() {
         int n = Math.max(1, rows.size());
-        return dp(56) * n + dp(4);
+        int want = dp(56) * n + dp(4);
+        int cap = (int) (getResources().getDisplayMetrics().heightPixels * 0.46f);
+        return Math.min(want, cap);
     }
 
     private void fitList() {

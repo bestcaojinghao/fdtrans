@@ -77,10 +77,21 @@ public class Main implements IXposedHookLoadPackage {
     private static volatile long startAt;
     private static volatile Application app;
     private static volatile int lastSeen = -1;
+    /**
+     * 用户最后一次触摸屏幕的时间。recreate() 会让 Compose 重建整棵树（实测 Dolphy 单帧 1654ms），
+     * 滚动中重建就是"一卡一卡"的直接来源，所以在触摸结束后静默一段时间才允许重建。
+     */
+    private static volatile long lastTouchAt;
+    private static volatile long lastMaybeAt;
     /** 每个界面类的刷新预算：{次数, 上次时间}。防止"译文不断到达 → 无限重建"导致页面来回乱动。 */
     private static final java.util.Map<String, long[]> REFRESH = new java.util.HashMap<String, long[]>();
     private static final int MAX_REFRESH_PER_PAGE = 12;
-    private static final long PAGE_MIN_GAP_MS = 2500L;
+    /** recreate 在 Compose 页面上的代价是"整棵树重建"，实测单帧可达 1.6s，所以间隔放宽到 8s。 */
+    private static final long PAGE_MIN_GAP_MS = 8000L;
+    /** 至少累积这么多条新译文才值得重建一次（避免为 1~2 条译文让整页闪一下）。 */
+    private static final int RECREATE_MIN_NEW = 6;
+    /** 触摸结束后静默多久才允许重建（滚动跟手期间绝不重建）。 */
+    private static final long TOUCH_QUIET_MS = 3000L;
     private static final long PAGE_RESET_MS = 45000L;
     /** 页面静置多久后允许补一次重建额度（毫秒）。 */
     private static final long IDLE_REFILL_MS = 6000L;
@@ -184,6 +195,14 @@ public class Main implements IXposedHookLoadPackage {
                             cur = new WeakReference<Activity>((Activity) p.thisObject);
                         }
                     });
+            // 触摸/滚动时间戳：滚动期间不重建，避免 Compose 整树重建造成的掉帧
+            XposedBridge.hookAllMethods(XposedHelpers.findClass("android.app.Activity", lp.classLoader),
+                    "dispatchTouchEvent", new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            lastTouchAt = System.currentTimeMillis();
+                        }
+                    });
         } catch (Throwable t) {
             Log("activity hook err " + t);
         }
@@ -191,9 +210,16 @@ public class Main implements IXposedHookLoadPackage {
         Translator.setListener(new Translator.Listener() {
             @Override
             public void onTranslated(String src, String dst) {
+                // 先把译文直接塞回当初要它的那个控件：不重建 Activity 就不会闪、不会掉滚动位置。
+                if (applyWaiter(src, dst)) return;
                 maybeRefresh();
             }
         });
+
+        installNotificationHooks(lp.classLoader);
+        installToastHooks(lp.classLoader);
+        installCanvasHooks(lp.classLoader);
+        installWebViewHooks(lp.classLoader);
 
         // 通用路径：View 体系的 app（RecyclerView / 普通 TextView）全部走这里。
         // 只替换纯 String 文本，带 span 的一律放过，避免区间越界崩溃。
@@ -202,15 +228,26 @@ public class Main implements IXposedHookLoadPackage {
             XC_MethodHook tvHook = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!Config.enabled()) return;
+                    if (!Config.enabled() || Config.paused()) return;
                     try {
                         Object o = param.args[0];
-                        if (!(o instanceof String)) return;
-                        String src = (String) o;
+                        if (!(o instanceof CharSequence)) return;
+                        CharSequence cs = (CharSequence) o;
+                        // 带区间的富文本一动就 setSpan 越界崩溃，只放行纯文本
+                        if (!plainText(cs)) return;
+                        String src = cs.toString();
                         if (src.length() < 2 || src.length() > 2000) return;
-                        String tr = translate(src, "ast");
-                    if (tr == null) return;
-                        param.args[0] = tr;
+                    String tr = translate(src, "ast");
+                    if (tr == null) {
+                        // 还没译文：记住是哪个控件要的，翻好之后直接回填，不用重建整屏
+                        Object self = param.thisObject;
+                        if (self instanceof android.widget.TextView && src.length() <= 300) {
+                            tvWait.put(src, new java.lang.ref.WeakReference<android.widget.TextView>(
+                                    (android.widget.TextView) self));
+                        }
+                        return;
+                    }
+                        param.args[0] = rebuild(cs, wrap(src, tr));
                         Log("TVIEW: [" + clip(src) + "] -> [" + clip(tr) + "]");
                     } catch (Throwable ignore) { }
                 }
@@ -231,6 +268,11 @@ public class Main implements IXposedHookLoadPackage {
     private static void maybeRefresh() {
         final Handler h = ui();
         if (h == null) return;
+        // 每来一批译文都往主线程投一次 Runnable，密集时会把主线程时间片吃掉；
+        // 500ms 内的重复请求直接合并。
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastMaybeAt < 500L) return;
+        lastMaybeAt = nowMs;
         final int mySeq;
         synchronized (Main.class) {
             if (firstPendingAt == 0L) firstPendingAt = System.currentTimeMillis();
@@ -276,6 +318,19 @@ public class Main implements IXposedHookLoadPackage {
             synchronized (Main.class) { firstPendingAt = 0L; }
             return;
         }
+        long nowTouch = System.currentTimeMillis();
+        if (nowTouch - lastTouchAt < TOUCH_QUIET_MS) {
+            // 用户正在滑动/点按：重建会让整页跳一下并掉帧，等手停下来再说
+            Log("skip refresh: user interacting (" + (nowTouch - lastTouchAt) + "ms)");
+            synchronized (Main.class) { firstPendingAt = 0L; }
+            return;
+        }
+        if (lastSeen >= 0 && n - lastSeen < RECREATE_MIN_NEW) {
+            // 只多了几条译文不值得闪一下整页；这些串会在下次自然重绘时由 hook 直接替换
+            Log("skip refresh: only " + (n - lastSeen) + " new");
+            synchronized (Main.class) { firstPendingAt = 0L; }
+            return;
+        }
         // 同一界面类的重建次数/间隔限制：超过预算就只用缓存，不再重建（下次进页面直接是中文）
         String key = a.getClass().getName();
         long now = System.currentTimeMillis();
@@ -312,6 +367,267 @@ public class Main implements IXposedHookLoadPackage {
     }
 
     /** 键盘弹起或有 EditText 持有焦点时，认为用户在输入。 */
+    /** 只放行纯文本；带 span 的富文本改长度会让 setSpan 越界崩溃。 */
+    static boolean plainText(CharSequence cs) {
+        try {
+            if (cs instanceof android.text.Spanned) {
+                android.text.Spanned sp = (android.text.Spanned) cs;
+                return sp.getSpans(0, cs.length(), Object.class).length == 0;
+            }
+        } catch (Throwable ignore) { }
+        return true;
+    }
+
+    /**
+     * 按原参数的真实类型重建 CharSequence（照抄 AllTrans 的 SetTextHookHandler）。
+     * 直接塞 String 会丢掉类型，个别控件（AlteredCharSequence / CharBuffer）会崩。
+     */
+    static CharSequence rebuild(CharSequence orig, String dst) {
+        try {
+            if (orig == null) return dst;
+            Class<?> c = orig.getClass();
+            // 先按 instanceof 抓"子类可能不同"的几种（CharBuffer.wrap 返回的是 HeapCharBuffer）
+            if (c == String.class) return dst;
+            if (orig instanceof java.nio.CharBuffer) {
+                java.nio.CharBuffer cb = java.nio.CharBuffer.allocate(dst.length() + 1);
+                cb.append(dst);
+                return cb;
+            }
+            if (orig instanceof android.text.SpannableStringBuilder) return new android.text.SpannableStringBuilder(dst);
+            if (orig instanceof android.text.SpannableString) return new android.text.SpannableString(dst);
+            if (orig instanceof android.text.SpannedString) return new android.text.SpannedString(dst);
+            if (orig instanceof StringBuffer) return new StringBuffer(dst);
+            if (orig instanceof StringBuilder) return new StringBuilder(dst);
+            if (orig instanceof android.text.AlteredCharSequence) {
+                return android.text.AlteredCharSequence.make(dst, null, 0, 0);
+            }
+            return new android.text.SpannableString(dst);
+        } catch (Throwable t) {
+            return dst;
+        }
+    }
+
+    /** 双语模式：译文下面再挂一行原文。 */
+    static String wrap(String src, String dst) {
+        if (!Config.bilingual() || src == null || dst == null) return dst;
+        if (dst.equals(src) || dst.contains(src)) return dst;
+        return dst + "\n" + src;
+    }
+
+    /** 命中就替换、未命中就排队：通知/Toast/画布这类不能等网络的地方统一走这里。 */
+    static void inline(Object[] args, int idx) {
+        if (args == null || idx >= args.length) return;
+        Object o = args[idx];
+        if (!(o instanceof CharSequence)) return;
+        CharSequence cs = (CharSequence) o;
+        String src = cs.toString();
+        if (src.length() < 2 || src.length() > 2000) return;
+        if (!plainText(cs)) return;
+        String tr = Translator.get(src);
+        if (tr == null) {
+            if (shouldTranslate(src)) Translator.submit(src);
+            return;
+        }
+        if (tr.equals(src)) return;
+        String out = wrap(src, tr);
+        args[idx] = (o instanceof String) ? out : rebuild(cs, out);
+    }
+
+    /** Toast：一闪而过的提示也必须中文。 */
+    private static void installToastHooks(ClassLoader cl) {
+        try {
+            Class<?> tc = XposedHelpers.findClass("android.widget.Toast", cl);
+            XposedHelpers.findAndHookMethod(tc, "setText", CharSequence.class, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!Config.enabled() || Config.paused()) return;
+                    try { inline(p.args, 0); } catch (Throwable ignore) { }
+                }
+            });
+            Log("toast hooks ok");
+        } catch (Throwable t) {
+            Log("toast hooks skip: " + t);
+        }
+    }
+
+    /** 网页里的文字：注入一段 JS，把正文文本节点换成缓存里的译文（通路口令 <-> 页面）。 */
+    public static class WebBridge {
+        @android.webkit.JavascriptInterface
+        public String t(String s) {
+            try {
+                if (!Config.enabled() || Config.paused() || s == null || s.length() > 500) return "";
+                String tr = Translator.get(s.trim());
+                if (tr == null || tr.equals(s)) return "";
+                return Config.bilingual() ? wrap(s.trim(), tr) : tr;
+            } catch (Throwable t) {
+                return "";
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        public void q(String s) {
+            try {
+                if (!Config.enabled() || Config.paused() || s == null) return;
+                String k = s.trim();
+                if (k.length() < 2 || k.length() > 500) return;
+                if (shouldTranslate(k)) Translator.submit(k);
+            } catch (Throwable ignore) { }
+        }
+    }
+
+    private static final String JS_WEB =
+        "(function(){try{var B=window.__fdtr_bridge;if(!B)return;" +
+        "var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,null,false),n,c=0;" +
+        "while((n=w.nextNode())&&c<800){var t=n.nodeValue;if(!t)continue;t=t.replace(/^\\s+|\\s+$/g,'');" +
+        "if(t.length<2||t.length>300)continue;if(!/[A-Za-z]{3}/.test(t))continue;c++;" +
+        "var v=B.t(t);if(v&&v.length>0){n.nodeValue=v;}else{B.q(t);}}" +
+        "try{if(document.title){var tv=B.t(document.title);if(tv&&tv.length>0)document.title=tv;}}catch(e2){}" +
+        "}catch(e){}})();";
+
+    private static void installWebViewHooks(ClassLoader cl) {
+        try {
+            Class<?> wc = XposedHelpers.findClass("android.webkit.WebViewClient", cl);
+            XposedHelpers.findAndHookMethod(wc, "onPageFinished",
+                    android.webkit.WebView.class, String.class, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    if (!Config.enabled() || Config.paused()) return;
+                    final android.webkit.WebView wv = (android.webkit.WebView) p.args[0];
+                    final Handler h = ui();
+                    if (wv == null || h == null) return;
+                    for (int k = 0; k < 3; k++) {
+                        final int delay = 500 + k * 1600;
+                        h.postDelayed(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    if (!Config.enabled() || Config.paused()) return;
+                                    wv.addJavascriptInterface(new WebBridge(), "__fdtr_bridge");
+                                    wv.evaluateJavascript(JS_WEB, null);
+                                } catch (Throwable ignore) { }
+                            }
+                        }, delay);
+                    }
+                }
+            });
+            Log("webview hooks ok");
+        } catch (Throwable t) {
+            Log("webview hooks skip: " + t);
+        }
+    }
+
+    /** 等译文的控件：译文一到就直接 setText 回去，免去 a.recreate() 的闪烁与掉滚动位置。 */
+    private static final java.util.Map<String, java.lang.ref.WeakReference<android.widget.TextView>> tvWait
+            = new java.util.concurrent.ConcurrentHashMap<String, java.lang.ref.WeakReference<android.widget.TextView>>();
+
+    /** 把译文回填到等待中的控件；返回 true 表示已经处理（不需要再重建界面）。 */
+    private static boolean applyWaiter(final String src, final String dst) {
+        final java.lang.ref.WeakReference<android.widget.TextView> ref = tvWait.remove(src);
+        if (ref == null) return false;
+        final android.widget.TextView tv = ref.get();
+        if (tv == null) return false;
+        final Handler h = ui();
+        if (h == null) return false;
+        h.post(new Runnable() {
+            @Override public void run() {
+                try {
+                    CharSequence cur = tv.getText();
+                    if (cur != null && !cur.toString().equals(src) && cur.toString().indexOf(src) < 0) return;
+                    tv.setText(rebuild(cur, wrap(src, dst)));
+                } catch (Throwable ignore) { }
+            }
+        });
+        return true;
+    }
+
+    /** 通知栏标题/正文：用户看不到中文的一个大缺口。 */
+    private static void installNotificationHooks(ClassLoader cl) {
+        try {
+            final XC_MethodHook h = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!Config.enabled() || Config.paused()) return;
+                    try {
+                        Object o = p.args[0];
+                        String src = (o instanceof CharSequence) ? o.toString() : null;
+                        inline(p.args, 0);
+                        if (src != null && p.args[0] != o) Log("NOTIF: [" + clip(src) + "] -> [" + clip(String.valueOf(p.args[0])) + "]");
+                    } catch (Throwable ignore) { }
+                }
+            };
+            Class<?> b = XposedHelpers.findClass("android.app.Notification$Builder", cl);
+            String[] setters = {"setContentTitle", "setContentText", "setSubText", "setTicker", "setContentInfo"};
+            for (String m : setters) {
+                try { XposedHelpers.findAndHookMethod(b, m, CharSequence.class, h); } catch (Throwable ignore) { }
+            }
+            try {
+                Class<?> rv = XposedHelpers.findClass("android.widget.RemoteViews", cl);
+                XposedHelpers.findAndHookMethod(rv, "setCharSequence", int.class, CharSequence.class,
+                        new XC_MethodHook() {
+                            @Override protected void beforeHookedMethod(MethodHookParam p) {
+                                if (!Config.enabled() || Config.paused()) return;
+                                try { inline(p.args, 1); } catch (Throwable ignore) { }
+                            }
+                        });
+            } catch (Throwable ignore) { }
+            Log("notification hooks ok");
+        } catch (Throwable t) {
+            Log("notification hooks skip: " + t);
+        }
+    }
+
+    /**
+     * 画布上的字：图表、游戏、自绘控件根本不经过 TextView，只能从 Canvas.drawText 下手。
+     * 这里只认缓存命中（绝不在这里发网络请求），未命中交给后台翻，下一次绘制自然变中文。
+     */
+    private static void installCanvasHooks(ClassLoader cl) {
+        try {
+            final XC_MethodHook h = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!Config.enabled() || Config.paused()) return;
+                    try {
+                        Object o = p.args[0];
+                        if (o == null) return;
+                        String src = o.toString();
+                        int n = src.length();
+                        if (n < 2 || n > 300) return;
+                        String tr = Translator.get(src);
+                        if (tr == null) {
+                            if (shouldTranslate(src)) Translator.submit(src);
+                            return;
+                        }
+                        if (tr.equals(src)) return;
+                        String out = wrap(src, tr);
+                        // 自绘控件按原文宽度排版，译文明显更宽会把布局挤破，这种情况放过
+                        android.graphics.Paint paint = null;
+                        for (int i = 1; i < p.args.length; i++) {
+                            if (p.args[i] instanceof android.graphics.Paint) { paint = (android.graphics.Paint) p.args[i]; break; }
+                        }
+                        if (paint != null) {
+                            try {
+                                float wSrc = paint.measureText(src), wDst = paint.measureText(out);
+                                if (wSrc > 0 && wDst > wSrc * 1.8f) return;
+                            } catch (Throwable ignore) { }
+                        }
+                        p.args[0] = (o instanceof String) ? out : rebuild((CharSequence) o, out);
+                    } catch (Throwable ignore) { }
+                }
+            };
+            Class<?> cv = XposedHelpers.findClass("android.graphics.Canvas", cl);
+            boolean ok = false;
+            try {
+                XposedHelpers.findAndHookMethod(cv, "drawText",
+                        String.class, float.class, float.class, android.graphics.Paint.class, h);
+                ok = true;
+            } catch (Throwable ignore) { }
+            try {
+                XposedHelpers.findAndHookMethod(cv, "drawText",
+                        CharSequence.class, int.class, int.class, float.class, float.class,
+                        android.graphics.Paint.class, h);
+                ok = true;
+            } catch (Throwable ignore) { }
+            if (ok) Log("canvas hooks ok");
+        } catch (Throwable t) {
+            Log("canvas hooks skip: " + t);
+        }
+    }
+
     private static boolean isUserTyping(Activity a) {
         try {
             android.view.View root = a.getWindow().peekDecorView();
@@ -410,10 +726,12 @@ public class Main implements IXposedHookLoadPackage {
         try {
             android.content.SharedPreferences sp = a.getSharedPreferences(Config.PREFS, 0);
             Config.setEnabled(sp.getBoolean("enabled", true));
+            Config.setPaused(sp.getBoolean("paused", false));
             Config.setClearCacheAt(sp.getLong("clearCacheAt", 0L));
             Config.setSkipNames(sp.getBoolean("skipNames", true));
             Config.setDebug(sp.getBoolean("debug", false));
             Config.setParallel(sp.getBoolean("parallel", true));
+            Config.setBilingual(sp.getBoolean("bilingual", false));
             Config.setLlm(sp.getBoolean("useLlm", false));
             Config.setLlmBase(sp.getString("llmBase", "https://api.4600655.xyz/v1"));
             Config.setLlmKey(sp.getString("llmKey", ""));
@@ -427,6 +745,31 @@ public class Main implements IXposedHookLoadPackage {
             Log("prefs loaded enabled=" + Config.enabled() + " clearAt=" + Config.clearCacheAt());
         } catch (Throwable t) {
             Log("prefs err " + t);
+        }
+    }
+
+    /** 撤回/恢复后让当前页面立刻重绘：清掉"已见过"状态并 recreate 一次。 */
+    private static void forceRefresh() {
+        try {
+            lastSeen = -1;
+            synchronized (Main.class) { firstPendingAt = 0L; }
+            try { REFRESH.clear(); } catch (Throwable t) {}
+            ui().postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Activity a = cur == null ? null : cur.get();
+                        if (a != null && !a.isFinishing()) {
+                            Log("force refresh -> recreate " + a.getClass().getName());
+                            a.recreate();
+                        }
+                    } catch (Throwable t) {
+                        Log("force refresh err " + t);
+                    }
+                }
+            }, 350L);
+        } catch (Throwable t) {
+            Log("forceRefresh err " + t);
         }
     }
 
@@ -481,6 +824,22 @@ public class Main implements IXposedHookLoadPackage {
                             Config.setSkipNames(v);
                             e.putBoolean("skipNames", v);
                         }
+                        if (i.hasExtra("bilingual")) {
+                            boolean v = i.getBooleanExtra("bilingual", false);
+                            Config.setBilingual(v);
+                            e.putBoolean("bilingual", v);
+                            forceRefresh();
+                        }
+                        if (i.hasExtra("paused")) {
+                            boolean v = i.getBooleanExtra("paused", false);
+                            Config.setPaused(v);
+                            e.putBoolean("paused", v);
+                            Log("paused=" + v + " -> force refresh");
+                            forceRefresh();
+                        }
+                        if (i.hasExtra("bounce")) {
+                            forceRefresh();
+                        }
                         if (i.getBooleanExtra("queryStat", false)) {
                             Translator.report(true);
                         }
@@ -529,11 +888,6 @@ public class Main implements IXposedHookLoadPackage {
         java.util.LinkedHashSet<String> names = new java.util.LinkedHashSet<String>();
         names.add(AST);
         names.add("androidx$compose$ui$text$AnnotatedString");
-        try {
-            names.addAll(ComposeText.discover(app));
-        } catch (Throwable t) {
-            Log("compose discover fail " + t);
-        }
         // 诊断：这个 ClassLoader 到底能不能加载它
         try {
             Log("cl=" + cl.getClass().getName() + " parent=" + cl.getParent());
@@ -555,11 +909,42 @@ public class Main implements IXposedHookLoadPackage {
                 Log("hook skip " + n + ": " + t);
             }
         }
+        if (hooked == 0) {
+            // 常见名都不在（R8 全改名 / Compose Multiplatform）：扫 dex 找真名。
+            // 扫 classes*.dex 要 500~700ms，绝不能放在 Application.onCreate 的主线程上，
+            // 否则冷启动白等半秒 —— 挪后台，扫到再补 hook。
+            final ClassLoader fcl = cl;
+            final Application fapp = app;
+            try {
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            long t0 = System.currentTimeMillis();
+                            java.util.List<String> found = ComposeText.discover(fapp);
+                            Log("compose discover bg: " + found.size() + " names in "
+                                    + (System.currentTimeMillis() - t0) + "ms");
+                            for (String n : found) {
+                                try {
+                                    Class<?> ast = XposedHelpers.findClass(n, fcl);
+                                    XposedBridge.hookAllConstructors(ast, composeCtorHook());
+                                    Log("AnnotatedString(bg) hooked: " + ast);
+                                } catch (Throwable ignore) { }
+                            }
+                        } catch (Throwable t) {
+                            Log("compose discover bg fail " + t);
+                        }
+                    }
+                }, "fdtrans-dexscan").start();
+            } catch (Throwable t) {
+                Log("compose discover bg start fail " + t);
+            }
+        }
         Log("compose hooks installed: " + hooked + " / " + names.size());
         installParagraphHooks(cl);
         installPlainTextCacheHooks(cl);
         installResourceHooks();
         installLayoutHooks();
+        installLauncherHooks(app, cl);
         if (Config.debug()) installDiagHooks(cl);
         int structOk = 0;
         if (hooked == 0) structOk = installStructuralHooks(app, cl);
@@ -678,13 +1063,176 @@ public class Main implements IXposedHookLoadPackage {
         }
     }
 
+    // ---------------- 桌面长按菜单：注入「加入翻译」 ----------------
+
+    private static volatile Object launcherMine;
+
+    /** 桌面（Oplus/Trebuchet 系 launcher3 分支）长按图标菜单里加一项。 */
+    private static void installLauncherHooks(Application app, ClassLoader cl) {
+        String pkg = app.getPackageName();
+        if (!pkg.equals("com.android.launcher") && !pkg.equals("com.android.launcher3")
+                && !pkg.contains("launcher")) return;
+        try {
+            final Class<?> popup = XposedHelpers.findClass(
+                    "com.android.launcher3.popup.PopupContainerWithArrow", cl);
+            final Class<?> scCls = XposedHelpers.findClass(
+                    "com.android.launcher3.popup.SystemShortcut", cl);
+            final Class<?> appInfoCls = XposedHelpers.findClass(
+                    "com.android.launcher3.popup.SystemShortcut$AppInfo", cl);
+
+            XposedBridge.hookAllMethods(popup, "populateAndShow", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!Config.enabled()) return;
+                    try {
+                        java.util.List list = null;
+                        for (Object a : p.args) {
+                            if (a instanceof java.util.List) list = (java.util.List) a;
+                        }
+                        if (list == null || list.isEmpty()) {
+                            Log("launcher inject: no shortcut list");
+                            return;
+                        }
+                        Object proto = null;
+                        for (Object o : list) {
+                            if (scCls.isInstance(o) && o.getClass().getName().contains("AppInfo")) { proto = o; break; }
+                        }
+                        if (proto == null) {
+                            for (Object o : list) {
+                                if (scCls.isInstance(o)) { proto = o; break; }
+                            }
+                        }
+                        if (proto == null) return;
+                        Object target = XposedHelpers.getObjectField(proto, "mTarget");
+                        Object itemInfo = XposedHelpers.getObjectField(proto, "mItemInfo");
+                        Object view = XposedHelpers.getObjectField(proto, "mOriginalView");
+                        Object mine = XposedHelpers.newInstance(appInfoCls, target, itemInfo, view);
+                        launcherMine = mine;
+                        list.add(mine);
+                        Log("launcher shortcut injected, total=" + list.size()
+                                + " pkg=" + pkgOf(itemInfo));
+                    } catch (Throwable t) {
+                        Log("launcher inject err " + t);
+                    }
+                }
+            });
+
+            // 菜单文字：把这一项的标题换成「加入翻译」
+            XposedBridge.hookAllMethods(scCls, "getIconAndLabelForPopupListWindow", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    if (launcherMine == null || p.thisObject != launcherMine) return;
+                    Object item = p.getResult();
+                    if (item == null) return;
+                    if (!setPopupTitle(item, "加入翻译")) Log("launcher title patch failed");
+                }
+            });
+
+            // 点击：改成加进作用域
+            XposedBridge.hookAllMethods(appInfoCls, "onClick", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!Config.enabled()) return;
+                    if (launcherMine == null || p.thisObject != launcherMine) return;
+                    p.setResult(null);
+                    Object self = p.thisObject;
+                    String pkgName = pkgOf(XposedHelpers.getObjectField(self, "mItemInfo"));
+                    try {
+                        Object target = XposedHelpers.getObjectField(self, "mTarget");
+                        XposedHelpers.callStaticMethod(scCls, "dismissTaskMenuView", target);
+                    } catch (Throwable t) {
+                        Log("dismiss menu err " + t);
+                    }
+                    Log("launcher tap on " + pkgName);
+                    if (pkgName != null) addScopeFromLauncher(app, pkgName);
+                }
+            });
+            Log("launcher hooks ok");
+        } catch (Throwable t) {
+            Log("launcher hooks err " + t);
+        }
+    }
+
+    /** 从 ItemInfo 取目标包名（launcher3 各分支方法名不一致，逐个试）。 */
+    private static String pkgOf(Object itemInfo) {
+        if (itemInfo == null) return null;
+        String[] m = {"getTargetPackage", "getTargetComponent"};
+        for (String n : m) {
+            try {
+                Object r = XposedHelpers.callMethod(itemInfo, n);
+                if (r instanceof String) return (String) r;
+                if (r instanceof android.content.ComponentName) {
+                    return ((android.content.ComponentName) r).getPackageName();
+                }
+            } catch (Throwable ignore) { }
+        }
+        return null;
+    }
+
+    /** 反射改 PopupListItem 的标题（COUI 的类在不同机型字段名不同）。 */
+    private static boolean setPopupTitle(Object item, String title) {
+        String[] setters = {"setTitle", "setText", "setLabel"};
+        for (String n : setters) {
+            try {
+                XposedHelpers.callMethod(item, n, title);
+                return true;
+            } catch (Throwable ignore) { }
+        }
+        String[] fields = {"title", "mTitle", "text", "mText", "label", "mLabel", "name", "mName"};
+        for (String f : fields) {
+            try {
+                java.lang.reflect.Field fd = item.getClass().getDeclaredField(f);
+                fd.setAccessible(true);
+                if (fd.getType() == String.class || CharSequence.class.isAssignableFrom(fd.getType())) {
+                    fd.set(item, title);
+                    return true;
+                }
+            } catch (Throwable ignore) { }
+        }
+        return false;
+    }
+
+    /** 长按菜单点「加入翻译」→ 写 LSPosed 作用域 → 重启 lspd → 杀掉该应用，下次打开即中文。 */
+    private static void addScopeFromLauncher(final android.content.Context ctx, final String pkg) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String msg;
+                try {
+                    java.util.Set<String> all = Scope.read(ctx);
+                    if (all.contains(pkg)) {
+                        msg = "已在翻译列表：" + Scope.shortName(pkg);
+                    } else {
+                        all.add(pkg);
+                        boolean ok = Scope.apply(ctx, all);
+                        Scope.restartLspd();
+                        try { Scope.su("am force-stop " + pkg + " 2>/dev/null"); } catch (Throwable ignore) { }
+                        msg = ok ? ("已加入翻译：" + Scope.shortName(pkg)) : "加入失败（root 未授权？）";
+                    }
+                } catch (Throwable t) {
+                    msg = "加入失败：" + t;
+                }
+                final String m = msg;
+                ui().post(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            android.widget.Toast.makeText(ctx, m, android.widget.Toast.LENGTH_LONG).show();
+                        } catch (Throwable ignore) { }
+                    }
+                });
+                Log(m);
+            }
+        }).start();
+    }
+
     private static void installResourceHooks() {
         try {
             Class<?> rc = Class.forName("android.content.res.Resources");
             XC_MethodHook h = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    if (!Config.enabled()) return;
+                    if (!Config.enabled() || Config.paused()) return;
                     try {
                         Object r = param.getResult();
                         if (!(r instanceof String)) return;
@@ -840,6 +1388,30 @@ public class Main implements IXposedHookLoadPackage {
     private static volatile int textCacheHooks;
 
     /** 目标进程自己没网时，定期收回模块 app 代翻的结果。 */
+    private static java.util.concurrent.ExecutorService pumpEx;
+
+    private static java.util.concurrent.ExecutorService pumpEx() {
+        java.util.concurrent.ExecutorService e = pumpEx;
+        if (e == null) {
+            synchronized (Main.class) {
+                if (pumpEx == null) {
+                    pumpEx = java.util.concurrent.Executors.newSingleThreadExecutor(new java.util.concurrent.ThreadFactory() {
+                        @Override
+                        public Thread newThread(Runnable r) {
+                            Thread t = new Thread(r, "fdtrans-pump");
+                            t.setPriority(Thread.MIN_PRIORITY);
+                            t.setDaemon(true);
+                            return t;
+                        }
+                    });
+                }
+                e = pumpEx;
+            }
+        }
+        return e;
+    }
+
+    /** 目标进程自己没网时，定期收回模块 app 代翻的结果。IO 一律放后台线程，不占 UI 线程。 */
     private static void startRemotePump() {
         final Handler h = ui();
         if (h == null) return;
@@ -847,7 +1419,16 @@ public class Main implements IXposedHookLoadPackage {
             @Override
             public void run() {
                 try {
-                    if (Translator.pumpRemote() > 0) maybeRefresh();
+                    pumpEx().execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            int n = 0;
+                            try {
+                                n = Translator.pumpRemote();
+                            } catch (Throwable ignore) { }
+                            if (n > 0) maybeRefresh();
+                        }
+                    });
                 } catch (Throwable ignore) { }
                 h.postDelayed(this, 2000L);
             }
@@ -859,7 +1440,7 @@ public class Main implements IXposedHookLoadPackage {
         return new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (!Config.enabled()) return;
+                if (!Config.enabled() || Config.paused()) return;
                 try {
                     Object[] a = param.args;
                     if (a == null || a.length == 0 || !(a[0] instanceof String)) return;
@@ -970,7 +1551,7 @@ public class Main implements IXposedHookLoadPackage {
         return new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (!Config.enabled()) return;
+                if (!Config.enabled() || Config.paused()) return;
                 try {
                     Object[] a = param.args;
                     if (a == null || a.length < 2) return;
@@ -1030,7 +1611,7 @@ public class Main implements IXposedHookLoadPackage {
         return new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                if (!Config.enabled()) return;
+                if (!Config.enabled() || Config.paused()) return;
                 try {
                     String src = firstString(param.args);
                     if (src == null || src.length() == 0) return;
@@ -1050,7 +1631,7 @@ public class Main implements IXposedHookLoadPackage {
         return new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                if (!Config.enabled()) return;
+                if (!Config.enabled() || Config.paused()) return;
                 try {
                     String src = firstString(param.args);
                     if (src == null || src.length() == 0) return;

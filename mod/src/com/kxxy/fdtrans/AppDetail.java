@@ -99,6 +99,51 @@ public class AppDetail extends Activity {
                 11, 0xFF7A7A7A), lp(4));
         root.addView(card, lp(18));
 
+        // ---- 只对这个应用：暂时撤回 / 恢复译文 ----
+        LinearLayout pauseCard = card();
+        pauseCard.addView(text("这个应用的译文", 15, 0xFFFFFFFF));
+        final Button btnPause = btn("", 0xFFFF8F00);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final boolean p = pausedOf(pkg);
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        btnPause.setText(p ? "现在显示英文原文 — 点这里恢复中文"
+                                : "暂时撤回成英文原文（点一下看原文）");
+                    }
+                });
+            }
+        }).start();
+        btnPause.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        final boolean now = pausedOf(pkg);
+                        boolean next = !now;
+                        java.util.Set<String> one = new java.util.LinkedHashSet<String>();
+                        one.add(pkg);
+                        // 先落盘（应用没在运行时广播收不到），再广播触发立即重绘
+                        Push.persistPaused(AppDetail.this, pkg, next);
+                        Push.bool(AppDetail.this, one, "paused", next);
+                        Push.bool(AppDetail.this, one, "bounce", true);
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                btnPause.setText(next ? "现在显示英文原文 — 点这里恢复中文"
+                                        : "暂时撤回成英文原文（点一下看原文）");
+                                toast(next ? "已撤回：这个应用立刻变回英文原文（其他应用不受影响）"
+                                        : "已恢复：这个应用重新显示中文");
+                            }
+                        });
+                    }
+                }).start();
+            }
+        });
+        pauseCard.addView(btnPause, lp(10));
+        pauseCard.addView(text("只影响这一个应用的显示：界面立刻回到英文原文，缓存和后台翻译都不动。再点一下回到中文。",
+                11, 0xFF7A7A7A), lp(4));
+        root.addView(pauseCard, lp(14));
+
         // ---- 现在翻了多少 ----
         cacheText = text("译文：读取中…", 14, 0xFFBDBDBD);
         root.addView(cacheText, lp(16));
@@ -499,6 +544,21 @@ public class AppDetail extends Activity {
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    /** 读这个应用自己的 fdtrans-hook.xml 里 paused 的值（需要 root，读不到就当未暂停）。 */
+    private boolean pausedOf(String pkg) {
+        try {
+            String xml = Scope.su("cat /data/data/" + pkg + "/shared_prefs/fdtrans-hook.xml 2>/dev/null");
+            if (xml == null) return false;
+            int i = xml.indexOf("name=\"paused\"");
+            if (i < 0) return false;
+            int seg = xml.indexOf("/>", i);
+            String frag = seg > 0 ? xml.substring(i, seg) : xml.substring(i);
+            return frag.contains("value=\"true\"");
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private void toast(String s) {

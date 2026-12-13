@@ -17,6 +17,8 @@ public final class Config {
     public static final String PREFS = "fdtrans-hook";
 
     private static volatile boolean enabled = true;
+    /** 暂时撤回：为 true 时 hook 一律放行原文（不翻译、不改文案），但翻译服务与缓存继续工作。 */
+    private static volatile boolean paused = false;
     private static volatile String engine = "bing";
     private static volatile long clearCacheAt;
     /** true = 保留应用/项目英文原名（不翻译单个词）；false = 全都翻 */
@@ -25,8 +27,18 @@ public final class Config {
     private static volatile boolean debug;
     /** 并行翻译：多引擎同时跑（默认开）。关掉只走 Bing，便于对照排查 */
     private static volatile boolean parallel = true;
+    /** 双语对照：译文下面再挂一行原文（默认关）。 */
+    private static volatile boolean bilingual = false;
 
     private Config() {}
+
+    public static boolean bilingual() {
+        return bilingual;
+    }
+
+    public static void setBilingual(boolean v) {
+        bilingual = v;
+    }
 
     public static boolean debug() {
         return debug;
@@ -42,6 +54,14 @@ public final class Config {
 
     public static void setParallel(boolean v) {
         parallel = v;
+    }
+
+    public static boolean paused() {
+        return paused;
+    }
+
+    public static void setPaused(boolean v) {
+        paused = v;
     }
 
     public static boolean enabled() {

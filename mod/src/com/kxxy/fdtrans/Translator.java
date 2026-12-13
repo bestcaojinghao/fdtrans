@@ -296,6 +296,7 @@ public final class Translator {
     public static synchronized int pumpRemote() {
         if (resFile == null || !resFile.exists()) return 0;
         int n = 0;
+        StringBuilder payload = new StringBuilder(256);
         try {
             java.io.BufferedReader r = new java.io.BufferedReader(
                     new java.io.InputStreamReader(new java.io.FileInputStream(resFile), "UTF-8"));
@@ -307,19 +308,42 @@ public final class Translator {
                     String src = unesc(line.substring(0, t));
                     String dst = unesc(line.substring(t + 1));
                     if (src.length() == 0 || dst.length() == 0) continue;
-                    put(src, dst);
+                    lastActiveAt = System.currentTimeMillis();
+                    String old = CACHE.put(src, dst);
+                    if (old == null || !old.equals(dst)) {
+                        payload.append(esc(src)).append('\t').append(esc(dst)).append('\n');
+                    }
                     SPOOLED.remove(src);
+                    DONE.incrementAndGet();
                     n++;
                 }
             } finally {
                 r.close();
             }
-            if (n > 0) resFile.delete();
+            if (n > 0) {
+                if (payload.length() > 0) appendDiskRaw(payload.toString());   // 一次性落盘，不在主线程逐条写
+                report(false);
+                resFile.delete();
+            }
         } catch (Throwable t) {
             Log.w(TAG, "pump err " + t);
         }
         if (n > 0) Log.i(TAG, "remote translations in: " + n + " cache=" + CACHE.size());
         return n;
+    }
+
+    private static synchronized void appendDiskRaw(String payload) {
+        try {
+            if (cacheOut == null && cacheFile != null) {
+                cacheOut = new FileOutputStream(cacheFile, true);
+            }
+            if (cacheOut != null) {
+                cacheOut.write(payload.getBytes("UTF-8"));
+                cacheOut.flush();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "cache write err " + t);
+        }
     }
 
     private static ThreadPoolExecutor pool() {
