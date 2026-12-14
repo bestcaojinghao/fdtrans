@@ -29,11 +29,76 @@ public final class Scope {
 
     private Scope() {}
 
+    /**
+     * root 通道候选。本机换过 root 方案（Magisk → KernelSU），su 的执行路径不固定：
+     * KernelSU 对未授权的 app 会把 /system/bin/su 从它的 mount ns 里藏掉，
+     * 此时 exec 报 ENOENT（error=2），必须先试绝对路径再试 ksu。
+     */
+    private static final String[][] SU_CANDIDATES = {
+            {"su", "-c"},
+            {"/system/bin/su", "-c"},
+            {"/debug_ramdisk/su", "-c"},
+            {"/data/adb/ksu/bin/ksu", "-c"},
+            {"/system/bin/ksu", "-c"},
+    };
+    private static volatile String[] suOk;
+
+    private static ProcessBuilder rootBuilder(String cmd, String extraFlag) {
+        if (suOk != null) {
+            java.util.List<String> l = new java.util.ArrayList<String>();
+            l.add(suOk[0]);
+            if (extraFlag != null) l.add(extraFlag);
+            l.add("-c");
+            l.add(cmd);
+            return new ProcessBuilder(l);
+        }
+        for (String[] c : SU_CANDIDATES) {
+            String bin = c[0];
+            File f = new File(bin);
+            // 相对名（"su"）交给 PATH 解析；绝对路径必须真的存在
+            if (bin.indexOf('/') >= 0 && !f.exists()) continue;
+            try {
+                java.util.List<String> l = new java.util.ArrayList<String>();
+                l.add(bin);
+                if (extraFlag != null) l.add(extraFlag);
+                l.add("-c");
+                l.add(cmd);
+                ProcessBuilder pb = new ProcessBuilder(l);
+                Process probe = pb.start();
+                boolean done = probe.waitFor(6, java.util.concurrent.TimeUnit.SECONDS);
+                if (!done) { probe.destroy(); continue; }
+                if (probe.exitValue() == 0) {
+                    suOk = new String[]{bin};
+                    Log.i(TAG, "root channel = " + bin);
+                    return pb;
+                }
+                Log.w(TAG, "root channel rejected: " + bin + " rc=" + probe.exitValue());
+            } catch (Throwable t) {
+                Log.w(TAG, "root channel miss: " + bin + " " + t);
+            }
+        }
+        StringBuilder tried = new StringBuilder();
+        for (String[] c : SU_CANDIDATES) {
+            tried.append(c[0]).append(new File(c[0]).exists() ? "(exists)" : "(hidden)").append(' ');
+        }
+        Log.w(TAG, "no root channel; tried: " + tried
+                + "→ 需要在 KernelSU / Magisk 管理器里给 " + "com.kxxy.fdtrans 授予 root");
+        return null;
+    }
+
+    /** 判断当前是否拿得到 root（Settings 用来提示用户）。 */
+    public static boolean hasRoot() {
+        String out = su("id -u");
+        return out != null && out.trim().startsWith("0");
+    }
+
     /** 跑一条 root 命令，返回合并后的输出（失败返回 "ERR <异常>"）。 */
     public static String su(String cmd) {
         Process p = null;
         try {
-            p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
+            ProcessBuilder pb = rootBuilder(cmd, null);
+            if (pb == null) return "ERR no-root-channel";
+            p = pb.redirectErrorStream(true).start();
             StringBuilder sb = new StringBuilder();
             BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
             String line;
@@ -57,7 +122,15 @@ public final class Scope {
     public static String suMM(String cmd) {
         Process p = null;
         try {
-            p = new ProcessBuilder("su", "-mm", "-c", cmd).redirectErrorStream(true).start();
+            ProcessBuilder pb = rootBuilder(cmd, "-mm");
+            if (pb != null) {
+                p = pb.redirectErrorStream(true).start();
+            } else {
+                // 有的 su 不支持 -mm（KernelSU 就没有），退回普通 su
+                pb = rootBuilder(cmd, null);
+                if (pb == null) return "ERR no-root-channel";
+                p = pb.redirectErrorStream(true).start();
+            }
             StringBuilder sb = new StringBuilder();
             BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
             String line;

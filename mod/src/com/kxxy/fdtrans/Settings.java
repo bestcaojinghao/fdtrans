@@ -836,6 +836,15 @@ public class Settings extends Activity {
         new Thread(new Runnable() {
             @Override
             public void run() {
+                final boolean root = Scope.hasRoot();
+                if (!root) {
+                    ui.post(new Runnable() { @Override public void run() {
+                        if (noteText != null) noteText.setText(
+                                "⚠ 拿不到 root：作用域读写、按应用暂停都需要 root。"
+                              + "请在 KernelSU / Magisk 管理器里给 com.kxxy.fdtrans 授予 root 后回来点「重新读取」。"
+                              + "\n（本机 KernelSU 会把 su 从没授权的应用里藏起来，表现就是 Cannot run program \"su\"）");
+                    }});
+                }
                 final Set<String> s = Scope.read(Settings.this);
                 final List<Row> out = new ArrayList<Row>();
                 if (s != null) {

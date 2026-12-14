@@ -157,6 +157,7 @@ public class Main implements IXposedHookLoadPackage {
         if (SKIP.contains(pkg)) return;
         if (pkg.startsWith("com.kxxy.")) return;   // 自家模块不互相 hook
         Log("module loaded in " + pkg);
+        final boolean launcherHost = pkg.toLowerCase().contains("launcher");
         final ClassLoader cl = lp.classLoader;
         startAt = System.currentTimeMillis();
 
@@ -170,6 +171,13 @@ public class Main implements IXposedHookLoadPackage {
                                 Application a = (Application) p.thisObject;
                                 app = a;
                                 loadPrefs(a);
+                                if (launcherHost) {
+                                    // 桌面进程只装「长按菜单加一项」，绝不翻译桌面本身：
+                                    // 桌面大改会触发整树重建，用户会看到图标闪烁。
+                                    installLauncherHooks(a, cl);
+                                    Log("launcher host ready");
+                                    return;
+                                }
                                 File dir = a.getFilesDir();
                                 Translator.init(a, dir);
         startRemotePump();
@@ -185,6 +193,7 @@ public class Main implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             Log("app hook err " + t);
         }
+        if (launcherHost) return;   // 桌面：只有上面那条 onCreate hook 需要，翻译通路全部跳过
 
         // 记录前台 Activity，供翻译完成后刷新
         try {
